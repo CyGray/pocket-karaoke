@@ -1,6 +1,6 @@
-# Pocket Karaoke 🎤
+# Pocket Karaoke
 
-**Turn an Android phone into a low-overhead karaoke microphone for a Windows laptop — over USB or local Wi-Fi.**
+**Turn an Android phone into a low-overhead karaoke microphone for a Windows laptop  -  over USB or local Wi-Fi.**
 
 Native **Slint desktop UI + Rust/WASAPI audio receiver**, plus a very small **Android microphone APK**. YouTube plays normally in your browser; Windows mixes it with your microphone through your 3.5 mm speakers. No Electron, WebView, virtual audio driver, subscription, or cloud.
 
@@ -9,6 +9,19 @@ Native **Slint desktop UI + Rust/WASAPI audio receiver**, plus a very small **An
 [**Download Windows GUI, CLI & Android APK**](https://github.com/CyGray/pocket-karaoke/releases/latest)
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
+
+## Audio path
+
+```mermaid
+flowchart LR
+    A[Android microphone] --> B[USB or local Wi-Fi]
+    B --> C[Rust receiver]
+    C --> D[Jitter buffer and gain]
+    D --> E[Windows WASAPI audio]
+    F[Browser playback] --> G[Windows audio mix]
+    E --> G
+    G --> H[Speakers or headphones]
+```
 
 ## Windows GUI
 
@@ -21,7 +34,7 @@ Double-click **pocket-karaoke.exe**. The new Slint interface provides:
 
 The [UI source is editable in Slint](ui/app.slint); its Rust event handlers are in [src/gui.rs](src/gui.rs).
 
-### USB setup — recommended
+### USB setup  -  recommended
 
 1. Plug your 3.5 mm speakers into the Windows laptop and select them as default output.
 2. Enable USB debugging on your Android phone and connect it by cable. Install [ADB platform-tools](https://developer.android.com/tools/releases/platform-tools).
