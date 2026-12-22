@@ -24,7 +24,7 @@ impl AudioQueue {
         let headroom = ((source_rate as u64 * 20) / 1000).max(2) as usize;
         let max_buffer = prebuffer.saturating_add(headroom);
         Self {
-            samples: VecDeque::with_capacity(max_buffer + 2048),
+            samples: VecDeque::with_capacity(max_buffer),
             source_rate,
             output_rate,
             prebuffer,
@@ -42,6 +42,7 @@ impl AudioQueue {
         let headroom = ((rate as u64 * 20) / 1000).max(2) as usize;
         self.max_buffer = self.prebuffer.saturating_add(headroom);
         self.clear();
+        self.samples.reserve(self.max_buffer);
     }
 
     pub fn clear(&mut self) {
@@ -53,16 +54,21 @@ impl AudioQueue {
     }
 
     pub fn append_pcm16(&mut self, pcm: &[u8]) {
+        // Trim before decoding so a stale network burst never allocates or holds
+        // the playback lock while decoding samples that won't be played.
+        let count = pcm.len() / 2;
+        let pcm = if self.samples.len() + count > self.max_buffer {
+            let newest = count.min(self.prebuffer);
+            let keep = self.prebuffer - newest;
+            let discard = self.samples.len().saturating_sub(keep);
+            self.samples.drain(..discard);
+            &pcm[(count - newest) * 2..count * 2]
+        } else {
+            pcm
+        };
         for pair in pcm.chunks_exact(2) {
             let sample = i16::from_le_bytes([pair[0], pair[1]]);
             self.samples.push_back(sample as f32 / 32768.0);
-        }
-        // Bound memory and latency even when the phone's audio clock runs fast.
-        if self.samples.len() > self.max_buffer {
-            let keep = self.prebuffer.min(self.samples.len());
-            while self.samples.len() > keep {
-                self.samples.pop_front();
-            }
         }
     }
 
@@ -131,7 +137,16 @@ mod tests {
     fn buffer_has_strict_limit_even_with_large_input() {
         let mut q = AudioQueue::new(48000, 48000, 40);
         q.append_pcm16(&pcm(&vec![1000; 25000]));
-        assert!(q.buffered_samples() <= 48000 * 2 * 40 / 1000);
+        assert_eq!(q.buffered_samples(), 48000 * 40 / 1000);
+    }
+
+    #[test]
+    fn congestion_keeps_latest_audio_not_stale_words() {
+        let mut q = AudioQueue::new(1000, 1000, 15);
+        q.append_pcm16(&pcm(&[1000; 30]));
+        q.append_pcm16(&pcm(&[24000; 15]));
+        assert_eq!(q.buffered_samples(), 15);
+        assert!((q.next_sample() - 24000.0 / 32768.0).abs() < 0.0001);
     }
 
     #[test]

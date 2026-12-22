@@ -9,6 +9,7 @@ import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Process;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowManager;
@@ -25,10 +26,12 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Android's built-in AudioRecord and plain TCP: no WebView, ads, SDK, or third-party libraries.
- * 16-bit mono PCM is captured and sent to the paired Windows receiver in ~20 ms chunks.
+ * 16-bit mono PCM is captured and sent to the paired Windows receiver in ~5 ms chunks without waiting for TCP in the capture thread.
  */
 public final class MainActivity extends Activity {
     private static final int MIC_PERMISSION_REQUEST = 1001;
@@ -87,7 +90,7 @@ public final class MainActivity extends Activity {
 
         TextView note = new TextView(this);
         note.setText("Keep this app open while singing. Use your laptop speakers for both YouTube and your voice. " +
-            "For the least feedback, place the phone behind the speakers and start at a low volume.");
+            "For the lowest delay, use USB and wired speakers. Start at a low volume to avoid feedback.");
         note.setTextSize(13);
         note.setPadding(0, dp(24), 0, 0);
         layout.addView(note);
@@ -170,6 +173,7 @@ public final class MainActivity extends Activity {
     private void capture(String host, int port, String pin) {
         AudioRecord recorder = null;
         Socket socket = new Socket();
+        LatestMicFrame pending = null;
         String finished = "Disconnected";
         try {
             // The permission can be revoked between pressing Connect and starting
@@ -215,7 +219,9 @@ public final class MainActivity extends Activity {
             socket.connect(new InetSocketAddress(host, port), 4000);
             socket.setTcpNoDelay(true);
             socket.setSoTimeout(4000);
-            socket.setSendBufferSize(4096);
+            // A small kernel send queue complements the small app queue.
+            // The OS may apply a larger minimum.
+            socket.setSendBufferSize(2048);
             OutputStream out = socket.getOutputStream();
             String handshake = String.format(Locale.ROOT, "PKARAOKE/1 %s %d\n", pin, rate);
             out.write(handshake.getBytes(StandardCharsets.US_ASCII));
@@ -233,7 +239,16 @@ public final class MainActivity extends Activity {
 
             // Recording only starts AFTER the server authenticates the pairing PIN.
             socket.setSoTimeout(0);
+            if (!streaming) return;
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            } catch (SecurityException ignored) {
+                // Capture must still work when a device disallows audio priority.
+            }
             recorder.startRecording();
+            if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                throw new IOException("Android did not start microphone capture.");
+            }
             AudioRecord liveRecorder = recorder;
             runOnUiThread(() -> {
                 if (streaming) {
@@ -242,11 +257,47 @@ public final class MainActivity extends Activity {
                         liveRecorder.getSampleRate() + " Hz)");
                 }
             });
+            LatestMicFrame mailbox = new LatestMicFrame(frameBytes);
+            pending = mailbox;
+            AtomicReference<IOException> sendFailure = new AtomicReference<>();
+            AtomicLong writingSince = new AtomicLong();
+            int packetSize = frameBytes;
+            Thread sender = new Thread(() -> {
+                byte[] packet = new byte[packetSize];
+                try {
+                    int count;
+                    while ((count = mailbox.take(packet)) > 0) {
+                        writingSince.set(System.nanoTime());
+                        try {
+                            out.write(packet, 0, count);
+                        } finally {
+                            writingSince.set(0L);
+                        }
+                    }
+                } catch (IOException e) {
+                    sendFailure.set(e);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    sendFailure.set(new IOException("Microphone sender interrupted.", e));
+                }
+            }, "karaoke-mic-network");
+            sender.start();
             byte[] frame = new byte[frameBytes];
             while (streaming) {
                 int count = recorder.read(frame, 0, frame.length, AudioRecord.READ_BLOCKING);
+                if (!streaming) break;
                 if (count < 0) throw new IOException("Microphone capture failed: " + count);
-                if (count > 0) out.write(frame, 0, count);
+                IOException failure = sendFailure.get();
+                if (failure != null) throw failure;
+                long start = writingSince.get();
+                if (start != 0 && System.nanoTime() - start >= LatestMicFrame.STALLED_WRITE_NS) {
+                    // An already blocked TCP write cannot safely be skipped mid-frame.
+                    // Drop this connection (including unsent PCM) instead of replaying it.
+                    try { socket.setSoLinger(true, 0); } catch (IOException ignored) { }
+                    throw new IOException("Connection too slow for live audio. Reconnect or use USB.");
+                }
+                // PCM16 uses complete two-byte samples.
+                if (count >= 2) mailbox.offer(frame, count & ~1);
             }
         } catch (Exception e) {
             if (streaming) {
@@ -255,6 +306,7 @@ public final class MainActivity extends Activity {
         } finally {
             streaming = false;
             activeSocket = null;
+            if (pending != null) pending.close();
             try { socket.close(); } catch (IOException ignored) { }
             if (recorder != null) {
                 try {

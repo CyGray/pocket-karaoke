@@ -28,7 +28,7 @@ flowchart LR
 Double-click **pocket-karaoke.exe**. The new Slint interface provides:
 - USB / Wi-Fi mode, fresh six-digit pairing PIN, and receiver start/stop.
 - Live Android microphone connected/disconnected status.
-- Microphone gain (0–200%, including mute) and a configurable 20–100 ms jitter buffer.
+- Microphone gain (0–200%, including mute) and a configurable 10–100 ms jitter buffer (15 ms by default).
 - Windows default speaker device display and a YouTube karaoke shortcut.
 - A native, CPU-only software renderer with no embedded browser or heavyweight UI framework.
 
@@ -94,7 +94,7 @@ GitHub Actions builds/tests both Windows binaries and the Android APK; tagged re
 
 - Slint **Winit + software renderer**, with default features disabled. No Skia/FemtoVG GPU renderer or WebView.
 - The mic is streamed as PCM16 mono (~96 KB/s at 48 kHz), with no FFmpeg/transcoding.
-- Bounded audio queue; 20–100 ms configurable prebuffer; non-blocking audio callback.
+- Bounded Android send queue and bounded Windows playback queue; 10–100 ms prebuffer; non-blocking audio callback. Older audio is discarded if the receiver falls behind.
 - Network accepts run in a small background thread. The UI checks mic status only every 200 ms.
 - YouTube music plays independently in the browser and is mixed by the existing Windows audio system.
 
@@ -104,7 +104,9 @@ GitHub Actions builds/tests both Windows binaries and the Android APK; tagged re
 
 - **Wi-Fi audio and the pairing PIN are sent without encryption.** Use trusted private networks only; never expose port 8765 to the public internet. USB is preferable on unknown networks.
 - Keep the phone away from speakers and begin at low volume to avoid loud acoustic feedback.
-- Latency includes Android capture, transport, buffering, and Windows output; USB tends to be steadier but does not guarantee imperceptible delay.
+- For the lowest delay: use the latest APK **and** Windows receiver, connect by USB (ADB), start with the 15 ms buffer, and choose the same **wired** output for the browser and mic in Windows Volume Mixer. If Wi-Fi crackles, try 20–30 ms before increasing it further. A stalled connection may drop instead of playing delayed vocals.
+- The app minimizes microphone lag; it does not delay or control YouTube. Actual mouth-to-speaker delay still depends on the phone, connection, Windows driver, and speakers. Check at low volume by briefly tapping near the phone and listening for a separate echo. A Bluetooth speaker adds its own output latency.
+- If Android refuses to install this update over an older debug APK because the signing keys differ, uninstall the old build and then install the new APK. This clears its local connection settings.
 - Android stops recording when you leave the foreground; keep its app open.
 - Supports one streaming phone at a time. No recording/uploading to a server, no accounts.
 

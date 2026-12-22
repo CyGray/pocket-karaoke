@@ -28,7 +28,7 @@ impl Options {
         let mut opts = Self {
             lan: false,
             port: PORT,
-            buffer_ms: 20,
+            buffer_ms: 15,
             gain: 1.0,
             list_devices: false,
         };

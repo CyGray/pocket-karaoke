@@ -47,6 +47,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Check live PCM queue
+        run: |
+          mkdir -p /tmp/pocket-karaoke-tests
+          javac -d /tmp/pocket-karaoke-tests android/app/src/main/java/com/cygray/pocketkaraoke/LatestMicFrame.java android/tests/LatestMicFrameTest.java
+          timeout 10s java -cp /tmp/pocket-karaoke-tests com.cygray.pocketkaraoke.LatestMicFrameTest
       - name: Install required Android SDK packages
         shell: bash
         run: |
