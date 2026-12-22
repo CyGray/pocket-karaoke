@@ -61,6 +61,15 @@ USB uses **ADB reverse TCP**, not the USB Audio device protocol. Repeat the ADB 
 
 While the receiver is running, the connection mode and buffer are locked until you stop it. Gain remains live.
 
+## Diagnose noticeable mic delay
+
+1. Update both the Android APK and Windows receiver. On Android, check **Diagnostics** before connecting.
+2. Set the browser and Windows default output to the same device, then start the receiver. Note whether the output is Bluetooth or wired. Reproduce the lag for 10–20 seconds at low volume.
+3. Disconnect the phone. On Android, tap **Share latest mic diagnostics**. On Windows, click **Diagnostics** and find the file with the same session ID. The CLI writes there too.
+4. Share both reports only if you choose to. For comparison, repeat with USB/ADB and wired output, changing one variable at a time.
+
+Reports stay on the devices unless shared. They contain audio timings and route information, but no PCM recordings, PIN, address or browser history. Disable Diagnostics to use the original protocol (including older receivers). See [diagnostic fields and limitations](docs/DIAGNOSTICS.md).
+
 ## Optional CLI
 
 The original terminal interface is retained separately as **pocket-karaoke-cli.exe**:

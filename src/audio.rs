@@ -15,6 +15,8 @@ pub struct AudioQueue {
     next: f32,
     phase: f64,
     started: bool,
+    pub(crate) trim_frames: u64,
+    pub(crate) underruns: u64,
 }
 
 impl AudioQueue {
@@ -33,10 +35,14 @@ impl AudioQueue {
             next: 0.0,
             phase: 0.0,
             started: false,
+            trim_frames: 0,
+            underruns: 0,
         }
     }
 
     pub fn set_source_rate(&mut self, rate: u32, buffer_ms: u32) {
+        self.trim_frames = 0;
+        self.underruns = 0;
         self.source_rate = rate;
         self.prebuffer = ((rate as u64 * buffer_ms as u64) / 1000).max(2) as usize;
         let headroom = ((rate as u64 * 20) / 1000).max(2) as usize;
@@ -61,6 +67,7 @@ impl AudioQueue {
             let newest = count.min(self.prebuffer);
             let keep = self.prebuffer - newest;
             let discard = self.samples.len().saturating_sub(keep);
+            self.trim_frames += (discard + count - newest) as u64;
             self.samples.drain(..discard);
             &pcm[(count - newest) * 2..count * 2]
         } else {
@@ -89,6 +96,7 @@ impl AudioQueue {
 
         while self.phase >= 1.0 {
             let Some(sample) = self.samples.pop_front() else {
+                self.underruns += 1;
                 self.started = false;
                 self.phase = 0.0;
                 return value;
@@ -101,7 +109,7 @@ impl AudioQueue {
         value
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub fn buffered_samples(&self) -> usize {
         self.samples.len()
     }

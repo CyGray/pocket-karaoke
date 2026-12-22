@@ -2,9 +2,12 @@ package com.cygray.pocketkaraoke;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
+import android.media.AudioTimestamp;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Build;
@@ -14,6 +17,7 @@ import android.text.InputType;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -24,8 +28,11 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -41,6 +48,9 @@ public final class MainActivity extends Activity {
     private TextView statusText;
     private Button connectButton;
     private Button disconnectButton;
+    private Button shareDiagnostics;
+    private CheckBox diagnostics;
+    private static final int DIAGNOSTIC_HEADER_BYTES = 26;
     private volatile boolean streaming;
     private volatile Socket activeSocket;
     private Thread captureThread;
@@ -81,6 +91,16 @@ public final class MainActivity extends Activity {
         disconnectButton.setText("Disconnect");
         disconnectButton.setEnabled(false);
         layout.addView(disconnectButton);
+
+        diagnostics = new CheckBox(this);
+        diagnostics.setText("Diagnostics (timings only, no recordings)");
+        layout.addView(diagnostics);
+
+        shareDiagnostics = new Button(this);
+        shareDiagnostics.setText("Share latest mic diagnostics");
+        shareDiagnostics.setEnabled(diagnosticFile().isFile());
+        shareDiagnostics.setOnClickListener(v -> shareDiagnostics());
+        layout.addView(shareDiagnostics);
 
         statusText = new TextView(this);
         statusText.setText("Disconnected");
@@ -166,15 +186,36 @@ public final class MainActivity extends Activity {
         disconnectButton.setEnabled(true);
         statusText.setText("Connecting to " + host + ":" + port + " ...");
 
-        captureThread = new Thread(() -> capture(host, port, pin), "karaoke-microphone");
+        boolean diagnosticMode = diagnostics.isChecked();
+        diagnostics.setEnabled(false);
+        captureThread = new Thread(() -> capture(host, port, pin, diagnosticMode), "karaoke-microphone");
         captureThread.start();
     }
 
-    private void capture(String host, int port, String pin) {
+    private java.io.File diagnosticFile() {
+        return new java.io.File(getFilesDir(), "latest-mic-diagnostics.txt");
+    }
+
+    private void shareDiagnostics() {
+        try {
+            String report = new String(Files.readAllBytes(diagnosticFile().toPath()), StandardCharsets.UTF_8);
+            Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, "Pocket Karaoke Android diagnostics")
+                .putExtra(Intent.EXTRA_TEXT, report);
+            startActivity(Intent.createChooser(share, "Share mic diagnostics"));
+        } catch (IOException e) {
+            statusText.setText("No saved diagnostics yet. Connect with Diagnostics, then disconnect.");
+        }
+    }
+
+    private void capture(String host, int port, String pin, boolean diagnosticMode) {
         AudioRecord recorder = null;
         Socket socket = new Socket();
         LatestMicFrame pending = null;
         String finished = "Disconnected";
+        String reason = "disconnected";
+        String id = diagnosticMode ? UUID.randomUUID().toString().replace("-", "").substring(0, 12) : "";
+        MicReport report = diagnosticMode ? new MicReport(id) : null;
         try {
             // The permission can be revoked between pressing Connect and starting
             // the background capture thread. Check again immediately before AudioRecord.
@@ -188,6 +229,7 @@ public final class MainActivity extends Activity {
                 : new int[]{MediaRecorder.AudioSource.MIC};
             int rate = 0;
             int frameBytes = 0;
+            int selectedSource = 0;
             for (int source : sources) {
                 for (int candidate : new int[]{48000, 44100}) {
                     int minBytes = AudioRecord.getMinBufferSize(
@@ -202,6 +244,7 @@ public final class MainActivity extends Activity {
                         AudioFormat.ENCODING_PCM_16BIT,
                         recordBufferBytes);
                     if (attempt.getState() == AudioRecord.STATE_INITIALIZED) {
+                        selectedSource = source;
                         recorder = attempt;
                         rate = candidate;
                         frameBytes = candidateFrame;
@@ -223,11 +266,21 @@ public final class MainActivity extends Activity {
             // The OS may apply a larger minimum.
             socket.setSendBufferSize(2048);
             OutputStream out = socket.getOutputStream();
-            String handshake = String.format(Locale.ROOT, "PKARAOKE/1 %s %d\n", pin, rate);
+            String handshake = diagnosticMode
+                ? String.format(Locale.ROOT, "PKARAOKE/2 %s %d %s\n", pin, rate, id)
+                : String.format(Locale.ROOT, "PKARAOKE/1 %s %d\n", pin, rate);
+            long helloSent = System.nanoTime();
             out.write(handshake.getBytes(StandardCharsets.US_ASCII));
             out.flush();
             String response = readResponse(socket);
-            if (!"OK".equals(response)) {
+            int helloRttUs = (int)((System.nanoTime() - helloSent) / 1000L);
+            if (!(diagnosticMode ? "OK2" : "OK").equals(response)) {
+                if (diagnosticMode && "ERR FORMAT".equals(response)) {
+                    throw new IOException("Update the Windows receiver before using diagnostics.");
+                }
+                if ("ERR DIAG".equals(response)) {
+                    throw new IOException("Windows could not create its diagnostics file.");
+                }
                 if ("ERR AUTH".equals(response)) {
                     throw new IOException("Wrong pairing PIN. Recheck the code shown on laptop.");
                 }
@@ -254,7 +307,8 @@ public final class MainActivity extends Activity {
                 if (streaming) {
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     statusText.setText("🎤 Connected — microphone live (" +
-                        liveRecorder.getSampleRate() + " Hz)");
+                        liveRecorder.getSampleRate() + " Hz)" +
+                        (diagnosticMode ? "\nDiagnostics active · " + id : ""));
                 }
             });
             LatestMicFrame mailbox = new LatestMicFrame(frameBytes);
@@ -262,14 +316,37 @@ public final class MainActivity extends Activity {
             AtomicReference<IOException> sendFailure = new AtomicReference<>();
             AtomicLong writingSince = new AtomicLong();
             int packetSize = frameBytes;
+            final int prefix = diagnosticMode ? DIAGNOSTIC_HEADER_BYTES : 0;
+            AtomicLong writeMaxUs = new AtomicLong();
+            AtomicLong sentFrames = new AtomicLong();
+            if (report != null) {
+                report.line("sdk=" + Build.VERSION.SDK_INT + " model=" + Build.MODEL +
+                    " source=" + (selectedSource == MediaRecorder.AudioSource.VOICE_PERFORMANCE ? "VOICE_PERFORMANCE" : "MIC") +
+                    " source_hz=" + rate + " native_capture_buffer_frames=" + recorder.getBufferSizeInFrames() +
+                    " app_packet_bytes=" + frameBytes + " tcp_send_buffer_bytes=" + socket.getSendBufferSize() +
+                    " hello_rtt_us=" + helloRttUs + " mode=" + (host.equals("127.0.0.1") ? "usb" : "wifi"));
+            }
             Thread sender = new Thread(() -> {
-                byte[] packet = new byte[packetSize];
+                byte[] packet = new byte[packetSize + prefix];
+                ByteBuffer header = diagnosticMode ? ByteBuffer.wrap(packet) : null;
+                LatestMicFrame.Metadata metadata = diagnosticMode ? new LatestMicFrame.Metadata() : null;
                 try {
                     int count;
-                    while ((count = mailbox.take(packet)) > 0) {
-                        writingSince.set(System.nanoTime());
+                    while ((count = mailbox.take(packet, prefix, metadata)) > 0) {
+                        long writeStart = System.nanoTime();
+                        if (header != null && metadata != null) {
+                            header.clear();
+                            header.putShort((short)count).putInt(metadata.sequence)
+                                .putLong((metadata.capturedAt - helloSent) / 1000L)
+                                .putLong((writeStart - helloSent) / 1000L).putInt(helloRttUs);
+                        }
+                        writingSince.set(writeStart);
                         try {
-                            out.write(packet, 0, count);
+                            out.write(packet, 0, count + prefix);
+                            if (diagnosticMode) {
+                                sentFrames.addAndGet(count / 2);
+                                writeMaxUs.accumulateAndGet((System.nanoTime() - writeStart) / 1000L, Math::max);
+                            }
                         } finally {
                             writingSince.set(0L);
                         }
@@ -283,24 +360,56 @@ public final class MainActivity extends Activity {
             }, "karaoke-mic-network");
             sender.start();
             byte[] frame = new byte[frameBytes];
+            long framesRead = 0;
+            long lastReport = System.nanoTime();
+            long readMaxUs = 0;
+            AudioTimestamp captureTimestamp = diagnosticMode ? new AudioTimestamp() : null;
             while (streaming) {
+                long readStart = diagnosticMode ? System.nanoTime() : 0;
                 int count = recorder.read(frame, 0, frame.length, AudioRecord.READ_BLOCKING);
                 if (!streaming) break;
-                if (count < 0) throw new IOException("Microphone capture failed: " + count);
+                if (count < 0) {
+                    reason = "capture_error_" + count;
+                    throw new IOException("Microphone capture failed: " + count);
+                }
                 IOException failure = sendFailure.get();
-                if (failure != null) throw failure;
+                if (failure != null) { reason = "send_error"; throw failure; }
                 long start = writingSince.get();
                 if (start != 0 && System.nanoTime() - start >= LatestMicFrame.STALLED_WRITE_NS) {
                     // An already blocked TCP write cannot safely be skipped mid-frame.
                     // Drop this connection (including unsent PCM) instead of replaying it.
                     try { socket.setSoLinger(true, 0); } catch (IOException ignored) { }
+                    reason = "send_stalled";
                     throw new IOException("Connection too slow for live audio. Reconnect or use USB.");
                 }
                 // PCM16 uses complete two-byte samples.
                 if (count >= 2) mailbox.offer(frame, count & ~1);
+                if (report != null) {
+                    long now = System.nanoTime();
+                    framesRead += count / 2;
+                    readMaxUs = Math.max(readMaxUs, (now - readStart) / 1000L);
+                    if (now - lastReport >= 1_000_000_000L) {
+                        String age = "NA";
+                        if (recorder.getTimestamp(captureTimestamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                            double endNs = captureTimestamp.nanoTime +
+                                (framesRead - captureTimestamp.framePosition) * 1_000_000_000.0 / rate;
+                            long estimated = Math.round((now - endNs) / 1000.0);
+                            if (estimated >= 0 && estimated < 5_000_000) age = Long.toString(estimated);
+                        }
+                        AudioDeviceInfo route = recorder.getRoutedDevice();
+                        report.line("t_us=" + (now - helloSent) / 1000L + " route_type=" +
+                            (route == null ? "NA" : route.getType()) + " read_frames_total=" + framesRead +
+                            " sent_frames_total=" + sentFrames.get() + " read_block_max_us=" + readMaxUs +
+                            " capture_age_est_us=" + age + " write_max_us=" + writeMaxUs.getAndSet(0) +
+                            " overwritten_packets_total=" + mailbox.overwritten() + " expired_packets_total=" + mailbox.expired());
+                        readMaxUs = 0;
+                        lastReport = now;
+                    }
+                }
             }
         } catch (Exception e) {
             if (streaming) {
+                if (reason.equals("disconnected")) reason = e.getClass().getSimpleName();
                 finished = "Connection stopped: " + e.getMessage();
             }
         } finally {
@@ -316,12 +425,22 @@ public final class MainActivity extends Activity {
                 } catch (IllegalStateException ignored) { }
                 recorder.release();
             }
+            if (report != null) {
+                report.line("end=" + reason);
+                try {
+                    Files.write(diagnosticFile().toPath(), report.text().getBytes(StandardCharsets.UTF_8));
+                } catch (IOException ignored) {
+                    finished += "\nCould not save Android diagnostics.";
+                }
+            }
             String message = finished;
             runOnUiThread(() -> {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 statusText.setText(message);
                 connectButton.setEnabled(true);
                 disconnectButton.setEnabled(false);
+                diagnostics.setEnabled(true);
+                shareDiagnostics.setEnabled(diagnosticFile().isFile());
             });
         }
     }

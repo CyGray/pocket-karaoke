@@ -2,7 +2,11 @@
 //! Chrome/YouTube audio with the microphone audio from this process.
 
 use crate::audio::AudioQueue;
-use crate::protocol::{parse_handshake, HandshakeError, HANDSHAKE_MAX, PORT};
+use crate::diagnostics::{OutputStats, Report};
+use crate::protocol::{
+    parse_handshake, DiagnosticFrame, HandshakeError, DIAG_HEADER_BYTES, HANDSHAKE_MAX,
+    MAX_PCM_BYTES, PORT,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use std::error::Error;
@@ -121,7 +125,7 @@ pub fn run() -> AppResult<()> {
     let gain = Arc::new(AtomicU32::new(opts.gain.to_bits()));
     let connected = Arc::new(AtomicBool::new(false));
 
-    let stream = open_audio_stream(
+    let (stream, output) = open_audio_stream(
         &device,
         &default.sample_format(),
         &config,
@@ -130,6 +134,18 @@ pub fn run() -> AppResult<()> {
         &gain,
     )?;
     stream.play()?;
+    let route = Arc::new(OutputRoute {
+        stats: output.0,
+        description: format!(
+            "{:?} hz={} channels={} format={:?} buffer={:?}",
+            device.name()?,
+            output_rate,
+            channels,
+            default.sample_format(),
+            output.1
+        ),
+        mode: if opts.lan { "wifi" } else { "usb" },
+    });
 
     let mut seed = [0u8; 4];
     getrandom::getrandom(&mut seed)
@@ -226,8 +242,11 @@ pub fn run() -> AppResult<()> {
                 let connected = connected.clone();
                 let pin = pin.clone();
                 let buffer_ms = opts.buffer_ms;
+                let route = route.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle_phone(socket, &pin, shared, connected, buffer_ms, None) {
+                    if let Err(e) =
+                        handle_phone(socket, &pin, shared, connected, buffer_ms, None, &route)
+                    {
                         eprintln!("Phone connection: {e}");
                     }
                 });
@@ -257,13 +276,16 @@ fn open_audio_stream(
     channels: usize,
     shared: &Arc<Mutex<AudioQueue>>,
     gain: &Arc<AtomicU32>,
-) -> AppResult<Stream> {
-    match build_audio_stream(device, format, config, channels, shared, gain) {
-        Ok(stream) => Ok(stream),
+) -> AppResult<(Stream, (Arc<OutputStats>, BufferSize))> {
+    let stats = Arc::new(OutputStats::default());
+    match build_audio_stream(device, format, config, channels, shared, gain, &stats) {
+        Ok(stream) => Ok((stream, (stats, config.buffer_size))),
         Err(_) if !matches!(config.buffer_size, BufferSize::Default) => {
             let mut fallback = config.clone();
             fallback.buffer_size = BufferSize::Default;
-            build_audio_stream(device, format, &fallback, channels, shared, gain)
+            let stream =
+                build_audio_stream(device, format, &fallback, channels, shared, gain, &stats)?;
+            Ok((stream, (stats, fallback.buffer_size)))
         }
         Err(e) => Err(e),
     }
@@ -276,34 +298,48 @@ fn build_audio_stream(
     channels: usize,
     shared: &Arc<Mutex<AudioQueue>>,
     gain: &Arc<AtomicU32>,
+    stats: &Arc<OutputStats>,
 ) -> AppResult<Stream> {
     let q = shared.clone();
     let g = gain.clone();
+    let telemetry = stats.clone();
+    let on_error = {
+        let stats = stats.clone();
+        move |error| {
+            stats.stream_errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!("Audio backend: {error}");
+        }
+    };
     let stream = match format {
         SampleFormat::F32 => device.build_output_stream(
             config,
-            move |data: &mut [f32], _| render(data, channels, &q, &g, 0.0, |sample| sample),
-            audio_error,
+            move |data: &mut [f32], info| {
+                observe_output(&telemetry, data.len() / channels, info);
+                render(data, channels, &q, &g, &telemetry, 0.0, |sample| sample)
+            },
+            on_error,
             None,
         )?,
         SampleFormat::I16 => device.build_output_stream(
             config,
-            move |data: &mut [i16], _| {
-                render(data, channels, &q, &g, 0, |sample| {
+            move |data: &mut [i16], info| {
+                observe_output(&telemetry, data.len() / channels, info);
+                render(data, channels, &q, &g, &telemetry, 0, |sample| {
                     (sample * 32767.0) as i16
                 })
             },
-            audio_error,
+            on_error,
             None,
         )?,
         SampleFormat::U16 => device.build_output_stream(
             config,
-            move |data: &mut [u16], _| {
-                render(data, channels, &q, &g, 32768, |sample| {
+            move |data: &mut [u16], info| {
+                observe_output(&telemetry, data.len() / channels, info);
+                render(data, channels, &q, &g, &telemetry, 32768, |sample| {
                     ((sample + 1.0) * 32767.5) as u16
                 })
             },
-            audio_error,
+            on_error,
             None,
         )?,
         other => return Err(format!("Unsupported output sample format: {other:?}").into()),
@@ -311,8 +347,18 @@ fn build_audio_stream(
     Ok(stream)
 }
 
-fn audio_error(error: cpal::StreamError) {
-    eprintln!("Audio backend: {error}");
+fn observe_output(stats: &OutputStats, frames: usize, info: &cpal::OutputCallbackInfo) {
+    let t = info.timestamp();
+    let prediction = t
+        .playback
+        .duration_since(&t.callback)
+        .map_or(0, |d| (d.as_micros() as u64).saturating_add(1));
+    stats
+        .playback_us_plus_one
+        .store(prediction, Ordering::Relaxed);
+    stats
+        .frames_per_callback
+        .store(frames as u64, Ordering::Relaxed);
 }
 
 fn render<T: Copy>(
@@ -320,11 +366,13 @@ fn render<T: Copy>(
     channels: usize,
     shared: &Arc<Mutex<AudioQueue>>,
     gain: &Arc<AtomicU32>,
+    stats: &OutputStats,
     silence: T,
     convert: impl Fn(f32) -> T,
 ) {
     // A callback must NEVER wait for a network thread. Silence instead.
     let Ok(mut queue) = shared.try_lock() else {
+        stats.lock_misses.fetch_add(1, Ordering::Relaxed);
         output.fill(silence);
         return;
     };
@@ -350,6 +398,12 @@ impl Drop for PhoneLease {
     }
 }
 
+struct OutputRoute {
+    stats: Arc<OutputStats>,
+    description: String,
+    mode: &'static str,
+}
+
 fn handle_phone(
     mut socket: TcpStream,
     pin: &str,
@@ -357,6 +411,7 @@ fn handle_phone(
     connected: Arc<AtomicBool>,
     buffer_ms: u32,
     running: Option<Arc<AtomicBool>>,
+    output: &OutputRoute,
 ) -> io::Result<()> {
     // Accepted sockets inherit non-blocking mode from Receiver's TcpListener on Windows.
     socket.set_nonblocking(false)?;
@@ -384,8 +439,8 @@ fn handle_phone(
             return Ok(());
         }
     };
-    let rate = match parse_handshake(text, pin) {
-        Ok(rate) => rate,
+    let hello = match parse_handshake(text, pin) {
+        Ok(hello) => hello,
         Err(HandshakeError::Authentication) => {
             socket.write_all(b"ERR AUTH\n")?;
             thread::sleep(Duration::from_millis(250)); // slow down wrong PIN guesses
@@ -407,8 +462,54 @@ fn handle_phone(
         busy: connected,
         shared: shared.clone(),
     };
+    let rate = hello.rate;
     if let Ok(mut queue) = shared.lock() {
         queue.set_source_rate(rate, buffer_ms);
+    }
+    if let Some(id) = hello.diagnostics_id {
+        let mut report = match Report::open(
+            &id,
+            output.mode,
+            buffer_ms,
+            &output.description,
+            rate,
+            &output.stats,
+        ) {
+            Ok(report) => report,
+            Err(e) => {
+                eprintln!("Cannot create diagnostic report: {e}");
+                socket.write_all(b"ERR DIAG\n")?;
+                return Ok(());
+            }
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let epoch = Instant::now();
+        socket.write_all(b"OK2\n")?;
+        let result = stream_diagnostics(
+            &mut socket,
+            &shared,
+            running.as_deref(),
+            &output.stats,
+            &mut report,
+            epoch,
+        );
+        let reason = match &result {
+            Ok(_) => "disconnected",
+            Err(e) => match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "read_timeout",
+                io::ErrorKind::UnexpectedEof => "remote_eof",
+                io::ErrorKind::ConnectionReset => "connection_reset",
+                io::ErrorKind::InvalidData => "invalid_frame",
+                _ => "io_error",
+            },
+        };
+        if let Ok(q) = shared.lock() {
+            let stats = (q.buffered_samples(), q.trim_frames, q.underruns);
+            drop(q);
+            let _ = report.write(epoch.elapsed().as_micros() as u64, stats, &output.stats);
+        }
+        report.finish(reason);
+        return result;
     }
     socket.write_all(b"OK\n")?;
     socket.set_read_timeout(Some(if running.is_some() {
@@ -464,6 +565,42 @@ fn handle_phone(
     Ok(())
 }
 
+fn stream_diagnostics(
+    socket: &mut TcpStream,
+    queue: &Mutex<AudioQueue>,
+    running: Option<&AtomicBool>,
+    output: &OutputStats,
+    report: &mut Report,
+    epoch: Instant,
+) -> io::Result<()> {
+    use std::io::{BufReader, ErrorKind};
+    let mut socket = BufReader::with_capacity(4096, socket);
+    let mut header = [0u8; DIAG_HEADER_BYTES];
+    let mut pcm = [0u8; MAX_PCM_BYTES];
+    while running.is_none_or(|active| active.load(Ordering::Acquire)) {
+        if socket.read(&mut header[..1])? == 0 {
+            break;
+        }
+        socket.read_exact(&mut header[1..])?;
+        let frame = DiagnosticFrame::parse(&header)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Invalid timing frame"))?;
+        socket.read_exact(&mut pcm[..frame.len])?;
+        let arrival_us = epoch.elapsed().as_micros() as u64;
+        report.observe(&frame, arrival_us);
+        let stats = {
+            let mut q = queue
+                .lock()
+                .map_err(|_| io::Error::other("Playback queue unavailable"))?;
+            q.append_pcm16(&pcm[..frame.len]);
+            (q.buffered_samples(), q.trim_frames, q.underruns)
+        };
+        if report.due(arrival_us) {
+            report.write(arrival_us, stats, output)?;
+        }
+    }
+    Ok(())
+}
+
 /// A running receiver owned by the Slint UI. The output stream stays alive
 /// for the lifetime of this object, while TCP accept/capture runs off-thread.
 pub struct Receiver {
@@ -506,7 +643,7 @@ impl Receiver {
         socket.set_nonblocking(true)?;
 
         let config = low_latency_config(&format);
-        let stream = open_audio_stream(
+        let (stream, output) = open_audio_stream(
             &device,
             &format.sample_format(),
             &config,
@@ -515,6 +652,18 @@ impl Receiver {
             &gain,
         )?;
         stream.play()?;
+        let route = Arc::new(OutputRoute {
+            stats: output.0,
+            description: format!(
+                "{:?} hz={} channels={} format={:?} buffer={:?}",
+                device_name,
+                output_rate,
+                channels,
+                format.sample_format(),
+                output.1
+            ),
+            mode: if lan { "wifi" } else { "usb" },
+        });
 
         let mut bytes = [0u8; 4];
         getrandom::getrandom(&mut bytes)
@@ -541,6 +690,7 @@ impl Receiver {
                         let connected = accept_connected.clone();
                         let pin = accept_pin.clone();
                         let still_running = accept_running.clone();
+                        let route = route.clone();
                         thread::spawn(move || {
                             if let Err(error) = handle_phone(
                                 stream,
@@ -549,6 +699,7 @@ impl Receiver {
                                 connected,
                                 buffer_ms,
                                 Some(still_running),
+                                &route,
                             ) {
                                 eprintln!("Phone connection: {error}");
                             }
@@ -660,6 +811,11 @@ mod tests {
             connected.clone(),
             20,
             Some(running),
+            &OutputRoute {
+                stats: Arc::new(OutputStats::default()),
+                description: "test".into(),
+                mode: "usb",
+            },
         )
         .unwrap();
         client.join().unwrap();

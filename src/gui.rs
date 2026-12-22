@@ -77,6 +77,21 @@ pub fn run() -> GuiResult<()> {
         }
     });
 
+    let diagnostics_ui = ui.as_weak();
+    ui.on_open_diagnostics(move || {
+        let result = (|| -> std::io::Result<()> {
+            let path = pocket_karaoke::diagnostics::folder()?;
+            std::fs::create_dir_all(&path)?;
+            std::process::Command::new("explorer.exe")
+                .arg(path)
+                .spawn()?;
+            Ok(())
+        })();
+        if let (Err(error), Some(ui)) = (result, diagnostics_ui.upgrade()) {
+            ui.set_error_message(format!("Could not open diagnostics: {error}").into());
+        }
+    });
+
     ui.on_open_youtube(|| {
         use std::os::windows::process::CommandExt;
         // Arguments are fixed, trusted strings: no user-input shell expansion.

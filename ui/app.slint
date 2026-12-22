@@ -1,4 +1,4 @@
-import { Slider, AboutSlint } from "std-widgets.slint";
+import { Slider, AboutSlint, Button } from "std-widgets.slint";
 
 component ModeTab inherits Rectangle {
     in property <string> label;
@@ -75,6 +75,7 @@ export component AppWindow inherits Window {
     callback gain-changed(float);
     callback buffer-changed(float);
     callback open-youtube();
+    callback open-diagnostics();
 
     VerticalLayout {
         padding: 22px;
@@ -389,6 +390,11 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;
+                }
+                Button {
+                    text: "Diagnostics";
+                    width: 104px;
+                    clicked => { root.open-diagnostics(); }
                 }
                 AboutSlint {
                     width: 95px;
