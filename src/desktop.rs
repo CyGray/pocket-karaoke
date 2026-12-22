@@ -4,14 +4,14 @@
 use crate::audio::AudioQueue;
 use crate::protocol::{parse_handshake, HandshakeError, HANDSHAKE_MAX, PORT};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 use std::error::Error;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
 
@@ -28,7 +28,7 @@ impl Options {
         let mut opts = Self {
             lan: false,
             port: PORT,
-            buffer_ms: 40,
+            buffer_ms: 20,
             gain: 1.0,
             list_devices: false,
         };
@@ -53,8 +53,8 @@ impl Options {
                         .ok_or("--buffer-ms needs a value")?
                         .parse()
                         .map_err(|_| "invalid buffer value")?;
-                    if !(20..=100).contains(&opts.buffer_ms) {
-                        return Err("--buffer-ms must be between 20 and 100".into());
+                    if !(10..=100).contains(&opts.buffer_ms) {
+                        return Err("--buffer-ms must be between 10 and 100".into());
                     }
                 }
                 "--gain" => {
@@ -85,7 +85,7 @@ fn help() {
          Usage:\n\
            pocket-karaoke.exe                  USB / loopback only (safe default)\n\
            pocket-karaoke.exe --lan            Accept phones on local Wi-Fi\n\
-           pocket-karaoke.exe --buffer-ms 60   Increase jitter buffer (20-100 ms)\n\
+           pocket-karaoke.exe --buffer-ms 60   Increase jitter buffer (10-100 ms)\n\
            pocket-karaoke.exe --gain 1.2       Initial microphone gain (0-3)\n\
            pocket-karaoke.exe --port 8765      Change TCP port\n\
            pocket-karaoke.exe --list-devices   List audio output devices\n\n\
@@ -110,7 +110,7 @@ pub fn run() -> AppResult<()> {
         "No default output device. Plug speakers into 3.5mm and select them in Windows Sound settings.",
     )?;
     let default = device.default_output_config()?;
-    let config: StreamConfig = default.config();
+    let config = low_latency_config(&default);
     let channels = config.channels as usize;
     let output_rate = config.sample_rate.0;
     let shared = Arc::new(Mutex::new(AudioQueue::new(
@@ -238,7 +238,38 @@ pub fn run() -> AppResult<()> {
     Ok(())
 }
 
+fn low_latency_config(default: &cpal::SupportedStreamConfig) -> StreamConfig {
+    let mut config = default.config();
+    let target_frames = (config.sample_rate.0 / 100).max(64); // ~10 ms
+    config.buffer_size = match default.buffer_size() {
+        SupportedBufferSize::Range { min, max } => {
+            BufferSize::Fixed(target_frames.clamp(*min, *max))
+        }
+        SupportedBufferSize::Unknown => BufferSize::Default,
+    };
+    config
+}
+
 fn open_audio_stream(
+    device: &cpal::Device,
+    format: &SampleFormat,
+    config: &StreamConfig,
+    channels: usize,
+    shared: &Arc<Mutex<AudioQueue>>,
+    gain: &Arc<AtomicU32>,
+) -> AppResult<Stream> {
+    match build_audio_stream(device, format, config, channels, shared, gain) {
+        Ok(stream) => Ok(stream),
+        Err(_) if !matches!(config.buffer_size, BufferSize::Default) => {
+            let mut fallback = config.clone();
+            fallback.buffer_size = BufferSize::Default;
+            build_audio_stream(device, format, &fallback, channels, shared, gain)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn build_audio_stream(
     device: &cpal::Device,
     format: &SampleFormat,
     config: &StreamConfig,
@@ -327,6 +358,8 @@ fn handle_phone(
     buffer_ms: u32,
     running: Option<Arc<AtomicBool>>,
 ) -> io::Result<()> {
+    // Accepted sockets inherit non-blocking mode from Receiver's TcpListener on Windows.
+    socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut header = Vec::with_capacity(HANDSHAKE_MAX);
@@ -388,6 +421,7 @@ fn handle_phone(
     let mut input = [0u8; 4096];
     let mut pcm = Vec::with_capacity(4098);
     let mut tail = None;
+    let mut last_audio = Instant::now();
     loop {
         if running
             .as_ref()
@@ -404,13 +438,17 @@ fn handle_phone(
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
             {
-                continue
+                if last_audio.elapsed() >= Duration::from_secs(3) {
+                    break;
+                }
+                continue;
             }
             Err(e) => return Err(e),
         };
         if bytes == 0 {
             break;
         }
+        last_audio = Instant::now();
         pcm.clear();
         if let Some(byte) = tail.take() {
             pcm.push(byte);
@@ -443,7 +481,7 @@ impl Receiver {
     /// Start a receiver in USB (loopback) or Wi-Fi (LAN) mode.
     pub fn start(lan: bool, port: u16, buffer_ms: u32, initial_gain: f32) -> AppResult<Self> {
         if port == 0
-            || !(20..=100).contains(&buffer_ms)
+            || !(10..=100).contains(&buffer_ms)
             || !initial_gain.is_finite()
             || !(0.0..=3.0).contains(&initial_gain)
         {
@@ -467,10 +505,11 @@ impl Receiver {
         let socket = TcpListener::bind((interface, port))?;
         socket.set_nonblocking(true)?;
 
+        let config = low_latency_config(&format);
         let stream = open_audio_stream(
             &device,
             &format.sample_format(),
-            &format.config(),
+            &config,
             channels,
             &queue,
             &gain,
@@ -575,5 +614,55 @@ fn local_lan_ipv4() -> Option<std::net::Ipv4Addr> {
     match socket.local_addr().ok()?.ip() {
         std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonblocking_listener_accepts_delayed_handshake_and_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let shared = Arc::new(Mutex::new(AudioQueue::new(48000, 48000, 20)));
+        let connected = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            // Delay guarantees accepted socket would hit WouldBlock if still non-blocking.
+            thread::sleep(Duration::from_millis(50));
+            s.write_all(b"PKARAOKE/1 123456 48000\n").unwrap();
+            let mut reply = [0u8; 3];
+            s.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"OK\n");
+            s.write_all(&[0x00, 0x10, 0x00, 0x20]).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+
+        handle_phone(
+            stream,
+            "123456",
+            shared.clone(),
+            connected.clone(),
+            20,
+            Some(running),
+        )
+        .unwrap();
+        client.join().unwrap();
+        assert!(!connected.load(Ordering::Acquire));
     }
 }

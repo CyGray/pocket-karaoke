@@ -20,7 +20,9 @@ pub struct AudioQueue {
 impl AudioQueue {
     pub fn new(source_rate: u32, output_rate: u32, buffer_ms: u32) -> Self {
         let prebuffer = ((source_rate as u64 * buffer_ms as u64) / 1000).max(2) as usize;
-        let max_buffer = ((source_rate as u64 * 200) / 1000) as usize;
+        // Cap queue tightly so clock drift or bursts never accumulate 200ms+ of stale audio.
+        let headroom = ((source_rate as u64 * 20) / 1000).max(2) as usize;
+        let max_buffer = prebuffer.saturating_add(headroom);
         Self {
             samples: VecDeque::with_capacity(max_buffer + 2048),
             source_rate,
@@ -37,7 +39,8 @@ impl AudioQueue {
     pub fn set_source_rate(&mut self, rate: u32, buffer_ms: u32) {
         self.source_rate = rate;
         self.prebuffer = ((rate as u64 * buffer_ms as u64) / 1000).max(2) as usize;
-        self.max_buffer = ((rate as u64 * 200) / 1000) as usize;
+        let headroom = ((rate as u64 * 20) / 1000).max(2) as usize;
+        self.max_buffer = self.prebuffer.saturating_add(headroom);
         self.clear();
     }
 
@@ -56,11 +59,10 @@ impl AudioQueue {
         }
         // Bound memory and latency even when the phone's audio clock runs fast.
         if self.samples.len() > self.max_buffer {
-            let keep = self.prebuffer.saturating_mul(2).min(self.samples.len());
+            let keep = self.prebuffer.min(self.samples.len());
             while self.samples.len() > keep {
                 self.samples.pop_front();
             }
-            self.started = false; // start again with a short, fresh prebuffer
         }
     }
 

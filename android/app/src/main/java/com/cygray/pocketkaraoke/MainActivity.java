@@ -93,6 +93,7 @@ public final class MainActivity extends Activity {
         layout.addView(note);
 
         ScrollView scroller = new ScrollView(this);
+        scroller.setFitsSystemWindows(true);
         scroller.addView(layout);
         setContentView(scroller);
 
@@ -177,33 +178,44 @@ public final class MainActivity extends Activity {
                 throw new SecurityException("Microphone permission was revoked.");
             }
             // 48 kHz is preferred. Fall back to 44.1 kHz for older devices.
-            int rate = 48000;
-            int minBytes = AudioRecord.getMinBufferSize(
-                rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            if (minBytes <= 0) {
-                rate = 44100;
-                minBytes = AudioRecord.getMinBufferSize(
-                    rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            // VOICE_PERFORMANCE (API 29+) requests Android's low-latency karaoke capture path.
+            int[] sources = Build.VERSION.SDK_INT >= 29
+                ? new int[]{MediaRecorder.AudioSource.VOICE_PERFORMANCE, MediaRecorder.AudioSource.MIC}
+                : new int[]{MediaRecorder.AudioSource.MIC};
+            int rate = 0;
+            int frameBytes = 0;
+            for (int source : sources) {
+                for (int candidate : new int[]{48000, 44100}) {
+                    int minBytes = AudioRecord.getMinBufferSize(
+                        candidate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBytes <= 0) continue;
+                    int candidateFrame = (candidate / 200) * 2; // ~5 ms per packet
+                    int recordBufferBytes = Math.max(minBytes, candidateFrame * 2);
+                    AudioRecord attempt = new AudioRecord(
+                        source,
+                        candidate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        recordBufferBytes);
+                    if (attempt.getState() == AudioRecord.STATE_INITIALIZED) {
+                        recorder = attempt;
+                        rate = candidate;
+                        frameBytes = candidateFrame;
+                        break;
+                    }
+                    attempt.release();
+                }
+                if (recorder != null) break;
             }
-            if (minBytes <= 0) throw new IOException("Device does not support mono PCM16 recording.");
-
-            int frameBytes = (rate / 50) * 2; // approximately 20 ms per packet
-            int recordBufferBytes = Math.max(minBytes * 2, frameBytes * 3);
-            recorder = new AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                rate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                recordBufferBytes);
-            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+            if (recorder == null) {
                 throw new IOException("Could not initialize Android microphone.");
             }
 
+            activeSocket = socket;
             socket.connect(new InetSocketAddress(host, port), 4000);
             socket.setTcpNoDelay(true);
             socket.setSoTimeout(4000);
             socket.setSendBufferSize(4096);
-            activeSocket = socket;
             OutputStream out = socket.getOutputStream();
             String handshake = String.format(Locale.ROOT, "PKARAOKE/1 %s %d\n", pin, rate);
             out.write(handshake.getBytes(StandardCharsets.US_ASCII));
@@ -237,7 +249,9 @@ public final class MainActivity extends Activity {
                 if (count > 0) out.write(frame, 0, count);
             }
         } catch (Exception e) {
-            finished = "Connection stopped: " + e.getMessage();
+            if (streaming) {
+                finished = "Connection stopped: " + e.getMessage();
+            }
         } finally {
             streaming = false;
             activeSocket = null;
@@ -272,6 +286,7 @@ public final class MainActivity extends Activity {
     }
 
     private void stopStreaming() {
+        if (!streaming) return;
         streaming = false;
         Socket socket = activeSocket;
         if (socket != null) {

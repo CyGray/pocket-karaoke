@@ -52,7 +52,7 @@ pub fn run() -> GuiResult<()> {
             return;
         }
         let wifi = ui.get_wifi_mode();
-        let buffer_ms = (ui.get_buffer_value().round() as u32).clamp(20, 100);
+        let buffer_ms = (ui.get_buffer_value().round() as u32).clamp(10, 100);
         let gain = (ui.get_gain_value() / 100.0).clamp(0.0, 2.0);
         match Receiver::start(wifi, 8765, buffer_ms, gain) {
             Ok(next) => {
@@ -78,6 +78,7 @@ pub fn run() -> GuiResult<()> {
     });
 
     ui.on_open_youtube(|| {
+        use std::os::windows::process::CommandExt;
         // Arguments are fixed, trusted strings: no user-input shell expansion.
         let _ = std::process::Command::new("cmd")
             .args([
@@ -86,6 +87,7 @@ pub fn run() -> GuiResult<()> {
                 "",
                 "https://www.youtube.com/results?search_query=karaoke+instrumental",
             ])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .spawn();
     });
 

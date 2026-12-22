@@ -67,9 +67,9 @@ export component AppWindow inherits Window {
     in-out property <string> connection-note: "Start the receiver to show a pairing PIN.";
     in-out property <string> error-message: "";
     in-out property <float> gain-value: 100;
-    in-out property <float> buffer-value: 40;
+    in-out property <float> buffer-value: 20;
     in-out property <string> gain-label: "100%";
-    in-out property <string> buffer-label: "40 ms";
+    in-out property <string> buffer-label: "20 ms";
 
     callback toggle-listening();
     callback gain-changed(float);
@@ -334,7 +334,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Slider {
-                        minimum: 20;
+                        minimum: 10;
                         maximum: 100;
                         value: root.buffer-value;
                         enabled: !root.listener-active;
